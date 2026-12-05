@@ -34,6 +34,100 @@ enum DeveloperDiskImage: String {
     case buildManifest = "https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/BuildManifest.plist"
 }
 
+final class RemotePairingPortResolver {
+    static let fallback: UInt16 = 49152
+
+    private let queue = DispatchQueue(label: "com.stossy11.stosdebug.remotePairingDiscovery")
+    private let completion = DispatchSemaphore(value: 0)
+    private var browser: NWBrowser?
+    private var connection: NWConnection?
+    private var resolvedPort: UInt16?
+    private var finished = false
+
+    static func resolve(timeout: TimeInterval = 5) -> UInt16 {
+        let worker = RemotePairingPortResolver()
+        worker.queue.async {
+            worker.start()
+        }
+        _ = worker.completion.wait(timeout: .now() + timeout)
+        return worker.queue.sync {
+            worker.finish()
+            return worker.resolvedPort ?? fallback
+        }
+    }
+
+    private func start() {
+        guard !finished else { return }
+
+        let parameters = NWParameters.tcp
+        parameters.includePeerToPeer = true
+
+        let browser = NWBrowser(
+            for: .bonjour(type: "_remotepairing._tcp", domain: "local."),
+            using: parameters
+        )
+        self.browser = browser
+
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self, !self.finished else { return }
+
+            let candidates = results.compactMap { result -> (endpoint: NWEndpoint, isLoopback: Bool)? in
+                guard case .service = result.endpoint else { return nil }
+                let isLoopback = result.interfaces.contains { $0.name.hasPrefix("lo") }
+                return (result.endpoint, isLoopback)
+            }
+
+            guard let selected = candidates.first(where: { $0.isLoopback }) ?? candidates.first else {
+                return
+            }
+
+            self.connection?.cancel()
+            let connection = NWConnection(to: selected.endpoint, using: parameters)
+            self.connection = connection
+
+            connection.pathUpdateHandler = { [weak self, weak connection] path in
+                guard let self, let connection, self.connection === connection, !self.finished,
+                      path.status == .satisfied else { return }
+                self.recordPort(from: connection)
+            }
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection, self.connection === connection, !self.finished else { return }
+                switch state {
+                case .ready, .waiting:
+                    self.recordPort(from: connection)
+                case .failed:
+                    self.finish()
+                default:
+                    break
+                }
+            }
+            connection.start(queue: self.queue)
+        }
+
+        browser.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.finish()
+            }
+        }
+        browser.start(queue: queue)
+    }
+
+    private func recordPort(from connection: NWConnection) {
+        guard case .hostPort(_, let port) = connection.currentPath?.remoteEndpoint,
+              port.rawValue != 0 else { return }
+        resolvedPort = port.rawValue
+        finish()
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        browser?.cancel()
+        connection?.cancel()
+        completion.signal()
+    }
+}
+
 
 
 final class DeviceManager: ObservableObject {
@@ -106,7 +200,7 @@ final class DeviceManager: ObservableObject {
         memset(&addr, 0, MemoryLayout<sockaddr_in>.size)
         
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = CFSwapInt16HostToBig(49152)
+        addr.sin_port = CFSwapInt16HostToBig(RemotePairingPortResolver.resolve())
         
         guard inet_pton(AF_INET, "10.7.0.1", &addr.sin_addr) == 1 else {
             throw "Invalid IP (shouldn't be possible)"
